@@ -127,3 +127,33 @@ describe("assertBulkEndpointScales", () => {
     ).rejects.toThrow(/non-empty/);
   });
 });
+
+describe("v0.4.0 — FakeDelegate.findMany honours orderBy", () => {
+  function seeded(): FakeDelegate {
+    const d = new FakeDelegate();
+    d.seed({ id: "b", createdAt: new Date(2000), nextRetryAt: new Date(10), claimedUntil: null });
+    d.seed({ id: "a", createdAt: new Date(1000), nextRetryAt: new Date(20), claimedUntil: new Date(5) });
+    d.seed({ id: "c", createdAt: new Date(3000), nextRetryAt: new Date(10), claimedUntil: new Date(7) });
+    return d;
+  }
+  const ids = (rows: Array<{ id: string }>) => rows.map((r) => r.id);
+
+  it("no orderBy → createdAt asc (the pre-0.4.0 behaviour)", async () => {
+    expect(ids(await seeded().findMany({ where: {} }))).toEqual(["a", "b", "c"]);
+  });
+  it("an array applies each key in turn", async () => {
+    const rows = await seeded().findMany({ where: {}, orderBy: [{ nextRetryAt: "asc" }, { createdAt: "asc" }] });
+    expect(ids(rows)).toEqual(["b", "c", "a"]);
+  });
+  it("desc reverses a key", async () => {
+    const rows = await seeded().findMany({ where: {}, orderBy: [{ nextRetryAt: "asc" }, { createdAt: "desc" }] });
+    expect(ids(rows)).toEqual(["c", "b", "a"]);
+  });
+  it("NULLs last under asc, first under desc (as Postgres)", async () => {
+    expect(ids(await seeded().findMany({ where: {}, orderBy: { claimedUntil: "asc" } }))).toEqual(["a", "c", "b"]);
+    expect(ids(await seeded().findMany({ where: {}, orderBy: { claimedUntil: "desc" } }))).toEqual(["b", "c", "a"]);
+  });
+  it("an unsupported direction throws instead of being ignored", async () => {
+    await expect(seeded().findMany({ where: {}, orderBy: { createdAt: "sideways" } })).rejects.toThrow(/unsupported orderBy/);
+  });
+});

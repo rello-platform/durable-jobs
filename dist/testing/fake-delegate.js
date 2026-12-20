@@ -84,6 +84,48 @@ function rowMatches(row, where) {
     }
     return true;
 }
+/** Prisma `orderBy` → ordered sort keys. Absent → createdAt asc (the pre-0.4.0 default). */
+function orderKeys(orderBy) {
+    if (orderBy === undefined || orderBy === null)
+        return [{ field: "createdAt", dir: 1 }];
+    const list = Array.isArray(orderBy) ? orderBy : [orderBy];
+    const keys = [];
+    for (const entry of list) {
+        if (!entry || typeof entry !== "object") {
+            throw new Error(`FakeDelegate.findMany: unsupported orderBy entry ${JSON.stringify(entry)}`);
+        }
+        for (const [field, dir] of Object.entries(entry)) {
+            if (dir !== "asc" && dir !== "desc") {
+                throw new Error(`FakeDelegate.findMany: unsupported orderBy direction for ${field}: ${JSON.stringify(dir)}`);
+            }
+            keys.push({ field, dir: dir === "asc" ? 1 : -1 });
+        }
+    }
+    return keys;
+}
+function sortable(v) {
+    if (v instanceof Date)
+        return v.getTime();
+    if (typeof v === "number" || typeof v === "string")
+        return v;
+    return null;
+}
+/** Compare by each key in turn; a stable sort keeps insertion order on a full tie. */
+function compareRows(a, b, keys) {
+    for (const { field, dir } of keys) {
+        const av = sortable(a[field]);
+        const bv = sortable(b[field]);
+        if (av === bv)
+            continue;
+        // Postgres puts NULLs last under ASC and first under DESC; mirror it.
+        if (av === null)
+            return dir;
+        if (bv === null)
+            return -dir;
+        return (av < bv ? -1 : 1) * dir;
+    }
+    return 0;
+}
 function applyData(row, data) {
     for (const [key, val] of Object.entries(data)) {
         if (val && typeof val === "object" && "increment" in val) {
@@ -143,9 +185,14 @@ export class FakeDelegate {
         return this.find(args.where) ?? null;
     }
     async findMany(args) {
+        // v0.4.0: honours Prisma's `orderBy` (one `{ field: "asc" | "desc" }` or an
+        // array of them, applied in order). Before, it always sorted by createdAt
+        // and ignored the caller's order, so no test on the fake could see the order
+        // drainBulkOpBatch asks for. With no orderBy it still sorts by createdAt.
+        const keys = orderKeys(args.orderBy);
         const matches = [...this.rows.values()]
             .filter((r) => rowMatches(r, args.where))
-            .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+            .sort((a, b) => compareRows(a, b, keys));
         const limited = args.take ? matches.slice(0, args.take) : matches;
         return limited.map((r) => ({ ...r }));
     }

@@ -272,6 +272,8 @@ expect(res.ok).toBe(true);              // writes stayed constant (1) across eve
 
 Tuning constants: `DEFAULT_CLAIM_TTL_MS` (15 min), `DEFAULT_CHUNK_SIZE` (25), `DEFAULT_SCAN_LIMIT` (50), `DEFAULT_BACKOFF_BASE_MS` (30s), `DEFAULT_BACKOFF_CAP_MS` (8 min).
 
+`drainBulkOpBatch` takes up to `DEFAULT_SCAN_LIMIT` candidates ordered by `nextRetryAt`, then `createdAt` (v0.4.0): the row due longest goes first, and a row that just failed goes to the back. Index `(status, nextRetryAt)`.
+
 ### Testing entry — `@rello-platform/durable-jobs/testing` (v0.1.1)
 
 | Symbol | Purpose |

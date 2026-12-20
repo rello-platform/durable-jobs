@@ -305,9 +305,15 @@ async function finalizeFailure(p) {
 export async function drainBulkOpBatch(args) {
     const prefix = args.logPrefix ?? "[durable-jobs:drainBatch]";
     const take = args.scanLimit ?? DEFAULT_SCAN_LIMIT;
+    // DUE ORDER (v0.4.0, Platform KA 5453 unit C): the row due longest goes
+    // first, and the older row breaks a tie. Under createdAt-only ordering a group
+    // of old rows that fail every try held all `take` places on every sweep (a
+    // failed row keeps its createdAt), so a newer due row waited behind them until
+    // they left the queue. A row that just failed has nextRetryAt = now + backoff
+    // and goes to the back. Every Rello Pending* model indexes (status, nextRetryAt).
     const candidates = await args.delegate.findMany({
         where: args.where,
-        orderBy: { createdAt: "asc" },
+        orderBy: [{ nextRetryAt: "asc" }, { createdAt: "asc" }],
         take,
         select: { id: true },
     });

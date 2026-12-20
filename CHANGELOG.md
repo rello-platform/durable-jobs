@@ -2,6 +2,19 @@
 
 All notable changes to `@rello-platform/durable-jobs`.
 
+## v0.4.0
+
+**The batch sweep takes due rows by `nextRetryAt`, then `createdAt`** (Platform KA 5453 unit C, ruled 2026-12-20).
+
+### Changed
+
+- **`drainBulkOpBatch` orders its candidates `[{ nextRetryAt: "asc" }, { createdAt: "asc" }]`** (was `{ createdAt: "asc" }`). A failed row keeps its `createdAt`, so under the old order a group of old rows that fail on every try took all `scanLimit` (50) places on every sweep, and a newer due row waited behind them until they left the queue (Rello's hub: 2,557 `PendingSignalBatch` rows held every place of the hourly sweep). Now the row due longest goes first, the older row breaks a tie, and a row that just failed (`nextRetryAt = now + backoff`) goes to the back. The `where`, the `take` (50) and the claim are unchanged. A consumer's `(status, nextRetryAt)` index serves the new order.
+- **Limit, stated:** the order only helps a newer row that is due before the failing rows are due again. With the 8-minute backoff cap and an hourly sweep, a group of failing rows is due again 8 minutes after it ran, so a row that becomes due later than that still waits for the group to rotate through (about `group size ÷ 50` sweeps), where before it waited until the group left the queue. Measured on a real Postgres through Rello's backstop (old rows fail on every try and dead-letter after 5, as the signal-batch drain does; one sweep an hour), the sweep in which the new row runs, v0.3.0 → v0.4.0: old rows just failed and due after the new row, 60 old rows: not in sweep 1 (later sweeps not counted) → sweep 1; 2,557 old rows: sweep 103 → sweep 1. Old rows overdue before the new row was due: 60 → sweep 6 → sweep 2; 2,557 → sweep 256 → sweep 52.
+
+### Testing entry
+
+- **`FakeDelegate.findMany` honours `orderBy`** (one `{ field: "asc" | "desc" }` or an array of them; NULLs last under asc, first under desc, as Postgres). It used to sort by `createdAt` and ignore the caller's order, so a test on the fake could not see the order `drainBulkOpBatch` asks for. With no `orderBy` it still sorts by `createdAt`. An unsupported direction throws.
+
 ## v0.1.1
 
 Ergonomics pass — five gaps the two proof consumers (Newsletter-Studio import + the Rello scale harness) surfaced while wiring v0.1.0. **All changes are backward-compatible: every v0.1.0 call site compiles unchanged against v0.1.1.**
