@@ -64,8 +64,8 @@ fi
 # tag-dist-gate (check-dist-fresh); STALE and UNVERIFIED both block.
 _c48_refs=$(cat 2>/dev/null || true)
 if printf '%s\n' "$_c48_refs" | grep -q 'refs/tags/'; then
-  printf '%s\n' "$_c48_refs" | npx --yes "github:rello-platform/scripts#v0.20.0" tag-dist-gate
-  npx --yes "github:rello-platform/scripts#v0.20.0" check-lockfile-ssh
+  printf '%s\n' "$_c48_refs" | npx --yes "github:rello-platform/scripts#v0.22.0" tag-dist-gate
+  npx --yes "github:rello-platform/scripts#v0.22.0" check-lockfile-ssh
 fi
 
 echo "[pre-push] tsc --noEmit..."
