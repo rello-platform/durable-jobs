@@ -105,10 +105,22 @@ export async function drainBulkOp(args) {
         }
         if (unmet) {
             if (claim) {
-                await args.delegate.updateMany({
-                    where: { id: intent.id, status: "PROCESSING" }, // claim-match guard
-                    data: { status: "WAITING", claimedUntil: null },
+                // HELD ROWS ROTATE (v0.5.0, Platform KA 5650, GD-8616). The batch sweep takes the
+                // rows due longest, so a held row that kept its due time took a place on every sweep,
+                // and 50 of them hid all other work for as long as they were held. `now` is the claim's
+                // instant: never earlier than the row's due time (the claim required that), never in the
+                // future, so a kick after the hold lifts still claims the row. Conditional on the row
+                // still being due: a gate may have written its own resume time, and that one stands.
+                const moved = await args.delegate.updateMany({
+                    where: { id: intent.id, status: "PROCESSING", nextRetryAt: { lte: now } }, // claim-match guard
+                    data: { status: "WAITING", claimedUntil: null, nextRetryAt: now },
                 });
+                if (moved.count === 0) {
+                    await args.delegate.updateMany({
+                        where: { id: intent.id, status: "PROCESSING" }, // claim-match guard
+                        data: { status: "WAITING", claimedUntil: null },
+                    });
+                }
             }
             return { status: "WAITING", processed: 0, succeeded: 0, failed: 0 };
         }
@@ -301,6 +313,9 @@ async function finalizeFailure(p) {
  * idle-skip (Neon HR-2): selects with `take`, returns early on zero candidates
  * BEFORE any write. The consumer supplies `drainOne` (a closure over its own
  * drainBulkOp call with its selectItems/processItem). Spec §4.3.
+ *
+ * One sweep tries at most `scanLimit` rows, the older rows `subjectOrder` brings in included;
+ * a candidate it doesn't reach keeps its due time, so it comes first in the next sweep.
  */
 export async function drainBulkOpBatch(args) {
     const prefix = args.logPrefix ?? "[durable-jobs:drainBatch]";
@@ -318,7 +333,7 @@ export async function drainBulkOpBatch(args) {
         select: { id: true },
     });
     const tally = {
-        candidates: candidates.length,
+        candidates: 0,
         completed: 0,
         waiting: 0,
         pending: 0,
@@ -328,9 +343,9 @@ export async function drainBulkOpBatch(args) {
     };
     if (candidates.length === 0)
         return tally; // count-first idle skip
-    for (const c of candidates) {
+    const drain = async (id) => {
         try {
-            const res = await args.drainOne(c.id);
+            const res = await args.drainOne(id);
             switch (res.status) {
                 case "COMPLETED":
                     tally.completed++;
@@ -353,10 +368,75 @@ export async function drainBulkOpBatch(args) {
         }
         catch (err) {
             tally.pending++;
-            console.error(`${prefix} drainOne threw for intent ${c.id}: ${err instanceof Error ? err.message : String(err)}`);
+            console.error(`${prefix} drainOne threw for intent ${id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    };
+    const seen = new Set();
+    /** True when a row must wait for `older`: one still open that isn't exhausted. */
+    const holds = (older) => older.some((o) => o.status !== "FAILED");
+    const visit = async (id) => {
+        if (seen.has(id) || tally.candidates >= take)
+            return;
+        seen.add(id);
+        const order = args.subjectOrder;
+        if (order) {
+            let mustWait = false;
+            try {
+                const older = await order.olderOpen(id);
+                // Each older row is visited the same way (its own older rows first), so the order holds
+                // along a chain. Rows only point at strictly older ones, and `seen` keeps it to one try a sweep.
+                for (const o of older) {
+                    if (o.due)
+                        await visit(o.id);
+                }
+                if (order.whenOlderStaysOpen === "wait" && holds(older)) {
+                    mustWait = holds(await order.olderOpen(id));
+                }
+            }
+            catch (err) {
+                // Unreadable is not "none": a "wait" row waits for a sweep that can read it.
+                mustWait = order.whenOlderStaysOpen === "wait";
+                console.error(`${prefix} couldn't read the older open rows for intent ${id}; ${mustWait ? "it waits for the next sweep" : "draining it"}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            if (tally.candidates >= take)
+                return; // the older rows used the sweep; this one keeps its due time
+            if (mustWait) {
+                tally.candidates++;
+                tally.waiting++;
+                await putBehind(args.delegate, id, prefix);
+                return;
+            }
+        }
+        tally.candidates++;
+        await drain(id);
+    };
+    for (const c of candidates)
+        await visit(c.id);
+    return tally;
+}
+/**
+ * A row that waits for an older one: WAITING and due now, so it goes behind the rows due before
+ * it and takes no place from them. No claim, so no try is spent. An exhausted FAILED row keeps
+ * its status (it must not start holding younger rows again); only its due time moves.
+ */
+async function putBehind(delegate, id, prefix) {
+    const now = new Date();
+    try {
+        const waiting = await delegate.updateMany({
+            where: { id, status: { in: ["PENDING", "WAITING"] }, nextRetryAt: { lte: now } },
+            data: { status: "WAITING", nextRetryAt: now },
+        });
+        if (waiting.count === 0) {
+            await delegate.updateMany({
+                where: { id, status: "FAILED", nextRetryAt: { lte: now } },
+                data: { nextRetryAt: now },
+            });
         }
     }
-    return tally;
+    catch (err) {
+        // It stays as it was and is read again next sweep.
+        console.error(`${prefix} couldn't move waiting intent ${id} behind the due rows: ${err instanceof Error ? err.message : String(err)}`);
+    }
 }
 /**
  * Reset stale claims (the backstop's MANDATORY first step — Kelly D1 2026-06-19).

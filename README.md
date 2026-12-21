@@ -274,6 +274,8 @@ Tuning constants: `DEFAULT_CLAIM_TTL_MS` (15 min), `DEFAULT_CHUNK_SIZE` (25), `D
 
 `drainBulkOpBatch` takes up to `DEFAULT_SCAN_LIMIT` candidates ordered by `nextRetryAt`, then `createdAt` (v0.4.0): the row due longest goes first, and a row that just failed goes to the back. Index `(status, nextRetryAt)`.
 
+A row a `gate` holds goes to the back too (v0.5.0), unless the gate wrote a later `nextRetryAt` itself. When two requests for one subject must land in the order they were made (a stage set twice, a tag added then removed), pass `subjectOrder` (v0.5.0): the older open row is tried first, and `whenOlderStaysOpen` says whether the younger one waits for it (`"wait"`) or runs anyway (`"go"`, for work that must not be held back).
+
 ### Testing entry — `@rello-platform/durable-jobs/testing` (v0.1.1)
 
 | Symbol | Purpose |

@@ -63,6 +63,10 @@ export interface DrainArgs<TPayload, TItem, TItemResult, TIntent extends BulkOpI
     /**
      * Cross-instance ordering gate (opt-in). Returns true while a prerequisite is
      * unmet; the drain releases the row to WAITING and the backstop re-attempts.
+     *
+     * v0.5.0: the release moves the row's `nextRetryAt` up to the claim's own instant, so
+     * a held row goes behind the rows due before it (it stays claimable at once). A gate
+     * that sets a LATER `nextRetryAt` on the row itself (a resume time) keeps it.
      */
     gate?: (intent: TIntent) => Promise<boolean>;
     /** Pull the work items out of the PERSISTED payload (never the request body). */
@@ -111,11 +115,42 @@ export interface DrainResult {
  * See module header for the invariant map.
  */
 export declare function drainBulkOp<TPayload, TItem, TItemResult, TIntent extends BulkOpIntent = BulkOpIntent>(args: DrainArgs<TPayload, TItem, TItemResult, TIntent>): Promise<DrainResult>;
+/** An open row created BEFORE a given row, in the same table and for an overlapping subject. */
+export interface OlderOpenRow {
+    id: string;
+    /** PENDING, WAITING, PROCESSING, or FAILED (exhausted: tried first, never waited for). */
+    status: BulkOpStatus;
+    /** Claimable now: not PROCESSING, and its `nextRetryAt` has passed. */
+    due: boolean;
+}
+/**
+ * Per-subject order for the batch sweep (v0.5.0, Platform KA 5650; GD-8617, GD-8618, GD-8619).
+ *
+ * Under the due order a younger request can come before an older one for the same subject (the
+ * older one failed and is due again later), so "set X, then set Y" could end at X. With this
+ * option the sweep reads the older open rows before it drains a candidate, and drains the due
+ * ones first, oldest first, in the same sweep.
+ */
+export interface SubjectOrder {
+    /** The older open rows for this row's subject(s), OLDEST FIRST; empty when there are none. A failed read must throw. */
+    olderOpen: (id: string) => PromiseLike<OlderOpenRow[]>;
+    /**
+     * When an older row is still open after its try (it failed, is held, isn't due, or another runner has it):
+     *  - "wait": the younger row waits (WAITING, due now, no try spent) until the older one ends. It ends:
+     *    a failing row dead-letters after its tries. For effects where the last or first writer wins.
+     *  - "go": the younger row runs in this sweep, as before v0.4.0. For work that must never be held back.
+     * An older row that is FAILED is exhausted, so nothing waits for it under either.
+     */
+    whenOlderStaysOpen: "wait" | "go";
+}
 /**
  * Drain ALL claimable rows for a selector (the backstop's inner loop). Count-first
  * idle-skip (Neon HR-2): selects with `take`, returns early on zero candidates
  * BEFORE any write. The consumer supplies `drainOne` (a closure over its own
  * drainBulkOp call with its selectItems/processItem). Spec §4.3.
+ *
+ * One sweep tries at most `scanLimit` rows, the older rows `subjectOrder` brings in included;
+ * a candidate it doesn't reach keeps its due time, so it comes first in the next sweep.
  */
 export declare function drainBulkOpBatch(args: {
     delegate: BulkOpDelegate<BulkOpIntent>;
@@ -123,8 +158,11 @@ export declare function drainBulkOpBatch(args: {
     where: Record<string, unknown>;
     scanLimit?: number;
     drainOne: (id: string) => Promise<DrainResult>;
+    /** Opt-in: an older open row for the same subject is tried first. Absent = the due order alone. */
+    subjectOrder?: SubjectOrder;
     logPrefix?: string;
 }): Promise<{
+    /** Rows this sweep looked at: drained, or put behind an older row for their subject. */
     candidates: number;
     completed: number;
     waiting: number;

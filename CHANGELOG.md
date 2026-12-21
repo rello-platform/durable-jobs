@@ -2,6 +2,22 @@
 
 All notable changes to `@rello-platform/durable-jobs`.
 
+## v0.5.0
+
+**Held rows rotate, and a subject's requests keep their order in the batch sweep** (Platform KA 5650; AUDIT 500 GD-8616, GD-8617, GD-8618, GD-8619). Use this version, not v0.4.0: v0.4.0's due order alone has both faults below.
+
+### Changed
+
+- **A row a `gate` releases to WAITING (unmet, or the gate threw) gets `nextRetryAt` = the claim's instant** (it kept its due time). Under v0.4.0's due order, 50 held rows with older due times took every place of every sweep, so a runnable row due later never ran. Now held rows go behind the due work: with H held rows, a runnable one is taken within `ceil((H + 1) / scanLimit)` sweeps, plus the rows due before it. The row stays claimable at once, so a kick after the hold lifts still works. **A gate that writes a later `nextRetryAt` itself (a resume time) keeps it.** The write is `updateMany({ where: { id, status: "PROCESSING", nextRetryAt: { lte } } })`, then the old write if that changed 0 rows: a hand-written delegate behind a gate must accept both.
+- `drainBulkOpBatch`'s `candidates` counts the rows the sweep looked at: drained, or put behind an older row. Without `subjectOrder` that is the number selected, as before.
+
+### Added
+
+- **`drainBulkOpBatch({ subjectOrder: { olderOpen, whenOlderStaysOpen } })`**, opt-in. Before a candidate is drained, the consumer's `olderOpen(id)` names the older-created open rows for the same subject; the due ones are drained first, oldest first, in the same sweep. If one is still open after that, `"wait"` puts the younger row behind (WAITING, due now, no try spent) until the older one ends, and `"go"` drains it anyway (v0.3.0's behaviour, for work that must not be held back). An exhausted FAILED row is tried first and never waited for. A failed read counts as unknown: a `"wait"` row waits, a `"go"` row runs. One sweep still tries at most `scanLimit` rows.
+- Types `SubjectOrder` and `OlderOpenRow`.
+
+The claim, the claim TTL, the try counts, the backoff and the candidate order are unchanged. Without `subjectOrder`, only the gate release differs from v0.4.0.
+
 ## v0.4.0
 
 **The batch sweep takes due rows by `nextRetryAt`, then `createdAt`** (Platform KA 5453 unit C, ruled 2026-12-20).
