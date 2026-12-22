@@ -352,7 +352,7 @@ describe("drainBulkOpBatch", () => {
       where: { status: { in: ["PENDING"] } },
       orderBy: [{ nextRetryAt: "asc" }, { createdAt: "asc" }],
       take: 50,
-      select: { id: true },
+      select: { id: true, createdAt: true },
     });
   });
 
@@ -391,7 +391,8 @@ describe("drainBulkOpBatch", () => {
       },
     });
     expect(res.candidates).toBe(50);
-    expect(drained[0]).toBe("new");
+    // v0.6.0: the due order picks the rows, then they run oldest first; the new row is the youngest.
+    expect(drained.at(-1)).toBe("new");
     expect(res.completed).toBe(1);
   });
 

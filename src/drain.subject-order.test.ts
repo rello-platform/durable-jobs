@@ -1,8 +1,8 @@
 /**
- * v0.5.0 (Platform KA 5650; AUDIT 500 GD-8616, GD-8617, GD-8618, GD-8619): the batch sweep under the due order.
- *   - HELD ROWS ROTATE: a row a gate releases to WAITING goes behind the rows due before the release.
- *   - SUBJECT ORDER: an older open row for the same subject is attempted first; a "wait" table's younger row runs only
- *     once no older one is open, a "go" table's runs after the older one's attempt (v0.3.0's order).
+ * The batch sweep under the due order (Platform KA 5650 and 5752; AUDIT 500 GD-8616 to GD-8619, GD-8881, GD-8885).
+ *   - HELD ROWS ROTATE (v0.5.0): a row a gate releases to WAITING goes behind the rows due before the release.
+ *   - REORDER, NEVER ADD (v0.6.0): a sweep's rows are the ones due longest, as v0.4.0 picks them; they run oldest first.
+ *   - SUBJECT ORDER (v0.6.0): with `subjectOrder`, a row waits while an older one of its subject is open and not exhausted.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { drainBulkOp, drainBulkOpBatch, type OlderOpenRow, type SubjectOrder } from "./drain.js";
@@ -38,18 +38,17 @@ function table(opts: { gate?: (p: P) => Promise<boolean>; mustNeverDrop?: boolea
     });
   const olderOpen = async (id: string): Promise<OlderOpenRow[]> => {
     const me = d.rows.get(id)!;
-    const now = Date.now();
     return [...d.rows.values()]
       .filter(
         (r) =>
           r.id !== id &&
           ["PENDING", "WAITING", "PROCESSING", "FAILED"].includes(r.status) &&
-          r.createdAt < me.createdAt &&
+          (r.createdAt < me.createdAt || (r.createdAt.getTime() === me.createdAt.getTime() && r.id < me.id)) &&
           (r.payload as P).subject !== undefined &&
           (r.payload as P).subject === (me.payload as P).subject,
       )
       .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
-      .map((r) => ({ id: r.id, status: r.status, due: r.status !== "PROCESSING" && r.nextRetryAt.getTime() <= now }));
+      .map((r) => ({ id: r.id, status: r.status, claimedUntil: r.claimedUntil }));
   };
   const sweep = (ms: number, subjectOrder?: SubjectOrder, scanLimit?: number) => {
     vi.setSystemTime(at(ms));
@@ -136,107 +135,254 @@ describe("held rows rotate (GD-8616)", () => {
   });
 });
 
-describe("subject order (GD-8617, GD-8618, GD-8619)", () => {
+describe("reorder, never add (GD-8617 to GD-8619, GD-8881, GD-8885)", () => {
   // The auditor's pair: A created -55 m, failed its third try, due -47 m; B created and due -50 m.
   const pair = (t: ReturnType<typeof table>, a: P = {}, b: P = {}) => {
     t.d.seed({ id: "A", payload: { subject: "lead", apply: "NURTURING", ...a }, attempts: 3, createdAt: at(T0 - 55 * MIN), nextRetryAt: at(T0 - 47 * MIN) });
     t.d.seed({ id: "B", payload: { subject: "lead", apply: "APPLICATION", ...b }, createdAt: at(T0 - 50 * MIN), nextRetryAt: at(T0 - 50 * MIN) });
   };
+  const BOTH = [["with the lookup", true], ["without it", false]] as const;
+  const orderOf = (t: ReturnType<typeof table>, lookup: boolean): SubjectOrder | undefined => (lookup ? { olderOpen: t.olderOpen } : undefined);
 
-  it.each(["wait", "go"] as const)("RED-FIRST GD-8617: the older request is applied first, both in one sweep (%s)", async (whenOlderStaysOpen) => {
+  it.each(BOTH)("GD-8617: both due: the older request runs first, both in one sweep (%s)", async (_n, lookup) => {
     const t = table();
     pair(t);
-    const s = await t.sweep(T0, { olderOpen: t.olderOpen, whenOlderStaysOpen });
+    const s = await t.sweep(T0, orderOf(t, lookup));
     expect(t.ran).toEqual(["A", "B"]);
     expect(t.state.get("lead")).toBe("APPLICATION");
     expect([s.candidates, s.completed]).toEqual([2, 2]);
   });
 
-  it("control: without subjectOrder the due order decides (B, then A)", async () => {
+  it("rows created at one instant run in id order, whatever order they were due in", async () => {
     const t = table();
-    pair(t);
+    for (const [i, id] of ["b", "a", "C", "c"].entries()) t.d.seed({ id, payload: {}, createdAt: at(T0 - HOUR), nextRetryAt: at(T0 - 30 * MIN + i) });
     await t.sweep(T0);
-    expect(t.ran).toEqual(["B", "A"]);
+    expect(t.ran).toEqual(["C", "a", "b", "c"]);
   });
 
-  it("wait: an older row that keeps failing dead-letters on its 5th try, and the younger one then runs in that sweep", async () => {
+  it.each(BOTH)("RED-FIRST GD-8881: 50 exhausted rows of B's lead and an unrelated due row X: X and B run in the first sweep (%s)", async (_n, lookup) => {
+    const t = table({ mustNeverDrop: false });
+    t.d.seed({ id: "X", payload: { subject: "other" }, attempts: 3, createdAt: at(T0 - 180 * MIN), nextRetryAt: at(T0 - 29 * MIN) });
+    for (let i = 0; i < 50; i++) {
+      t.d.seed({ id: `f${i}`, payload: { subject: "lead", fails: true }, status: "FAILED", attempts: 5, createdAt: at(T0 - 120 * MIN + i), nextRetryAt: at(T0 - MIN) });
+    }
+    t.d.seed({ id: "B", payload: { subject: "lead", apply: "APPLICATION" }, createdAt: at(T0 - 50 * MIN), nextRetryAt: at(T0 - 50 * MIN) });
+    const s = await t.sweep(T0, orderOf(t, lookup));
+    expect([t.ran.includes("X"), t.ran.includes("B"), t.ran.length, s.candidates]).toEqual([true, true, 50, 50]);
+  });
+
+  it("nothing is added: an older row that isn't among the rows due longest isn't run for a younger one", async () => {
+    const t = table();
+    pair(t);
+    const s = await t.sweep(T0, { olderOpen: t.olderOpen }, 1);
+    expect([t.ran, s.candidates, s.waiting]).toEqual([[], 1, 1]); // B is due longest; A is open, so B waits
+    await t.sweep(T0 + HOUR, { olderOpen: t.olderOpen }, 1);
+    await t.sweep(T0 + 2 * HOUR, { olderOpen: t.olderOpen }, 1);
+    expect(t.ran).toEqual(["A", "B"]);
+  });
+
+  it("an older row that keeps failing dead-letters on its 5th try, and the younger one then runs in that sweep", async () => {
     const t = table();
     pair(t, { fails: true });
     t.d.rows.get("A")!.attempts = 0;
-    const order: SubjectOrder = { olderOpen: t.olderOpen, whenOlderStaysOpen: "wait" };
     for (let k = 0; k < 4; k++) {
-      await t.sweep(T0 + k * HOUR, order);
+      await t.sweep(T0 + k * HOUR, { olderOpen: t.olderOpen });
       expect([t.d.rows.get("A")!.status, t.d.rows.get("B")!.status, t.d.rows.get("B")!.attempts]).toEqual(["PENDING", "WAITING", 0]);
     }
-    await t.sweep(T0 + 4 * HOUR, order);
+    await t.sweep(T0 + 4 * HOUR, { olderOpen: t.olderOpen });
     expect([t.d.rows.get("A")!.status, t.d.rows.get("B")!.status]).toEqual(["DEAD_LETTER", "COMPLETED"]);
     expect(t.ran).toEqual(["A", "A", "A", "A", "A", "B"]);
   });
 
-  it("wait: an exhausted FAILED older row (a table without mustNeverDrop) is tried first and never waited for", async () => {
-    const t = table({ mustNeverDrop: false });
-    pair(t, { fails: true });
-    Object.assign(t.d.rows.get("A")!, { status: "FAILED", attempts: 7 });
-    await t.sweep(T0, { olderOpen: t.olderOpen, whenOlderStaysOpen: "wait" });
-    expect(t.ran).toEqual(["A", "B"]);
-    expect(t.d.rows.get("B")!.status).toBe("COMPLETED");
-  });
-
-  it("wait: an older row another runner holds (PROCESSING), or one not due yet, holds the younger one; it spends no try", async () => {
-    for (const older of [{ status: "PROCESSING" as const, claimedUntil: at(T0 + 10 * MIN) }, { status: "PENDING" as const, nextRetryAt: at(T0 + 5 * MIN) }]) {
-      const t = table();
-      pair(t);
-      Object.assign(t.d.rows.get("A")!, older);
-      const s = await t.sweep(T0, { olderOpen: t.olderOpen, whenOlderStaysOpen: "wait" });
-      expect(t.ran).toEqual([]);
-      expect(s.waiting).toBe(1);
-      expect([t.d.rows.get("B")!.status, t.d.rows.get("B")!.attempts, t.d.rows.get("B")!.nextRetryAt]).toEqual(["WAITING", 0, at(T0)]);
-    }
-  });
-
-  it("go: the younger row runs in the same sweep when the older one fails, is held or isn't due (v0.3.0; nothing is withheld)", async () => {
-    for (const [a, over] of [[{ fails: true }, {}], [{ held: true }, {}], [{}, { nextRetryAt: at(T0 + 5 * MIN) }]] as Array<[P, object]>) {
-      const t = table({ gate: async (p) => p.held === true });
-      pair(t, a);
-      Object.assign(t.d.rows.get("A")!, over);
-      await t.sweep(T0, { olderOpen: t.olderOpen, whenOlderStaysOpen: "go" });
+  it("an exhausted FAILED older row holds nothing, due or not", async () => {
+    for (const due of [-47, 5]) {
+      const t = table({ mustNeverDrop: false });
+      pair(t, { fails: true });
+      Object.assign(t.d.rows.get("A")!, { status: "FAILED", attempts: 7, nextRetryAt: at(T0 + due * MIN) });
+      await t.sweep(T0, { olderOpen: t.olderOpen });
       expect(t.d.rows.get("B")!.status).toBe("COMPLETED");
     }
   });
 
-  it("wait: rows waiting behind an older one rotate too: 50 of them never hide other work", async () => {
+  it("an older row another runner holds, or one not due yet, holds the younger one: it's moved behind and spends no try", async () => {
+    for (const older of [{ status: "PROCESSING" as const, claimedUntil: at(T0 + 10 * MIN) }, { status: "PENDING" as const, nextRetryAt: at(T0 + 5 * MIN) }]) {
+      const t = table();
+      pair(t);
+      Object.assign(t.d.rows.get("A")!, older);
+      const s = await t.sweep(T0, { olderOpen: t.olderOpen });
+      expect([t.ran, s.candidates, s.waiting]).toEqual([[], 1, 1]);
+      expect([t.d.rows.get("B")!.status, t.d.rows.get("B")!.attempts, t.d.rows.get("B")!.nextRetryAt]).toEqual(["WAITING", 0, at(T0)]);
+    }
+  });
+
+  it("an exhausted row that waits for an older one is moved too, and stays exhausted", async () => {
+    const t = table({ mustNeverDrop: false });
+    pair(t);
+    Object.assign(t.d.rows.get("A")!, { nextRetryAt: at(T0 + 5 * MIN) });
+    Object.assign(t.d.rows.get("B")!, { status: "FAILED", attempts: 5 });
+    await t.sweep(T0, { olderOpen: t.olderOpen });
+    expect([t.ran, t.d.rows.get("B")!.status, t.d.rows.get("B")!.nextRetryAt]).toEqual([[], "FAILED", at(T0)]);
+  });
+
+  it("RED-FIRST GD-8885: a PROCESSING row without claimedUntil isn't a claim: it holds nothing and is logged once a sweep", async () => {
+    const t = table();
+    pair(t);
+    Object.assign(t.d.rows.get("A")!, { status: "PROCESSING", claimedUntil: null });
+    t.d.seed({ id: "C", payload: { subject: "lead" }, createdAt: at(T0 - 40 * MIN), nextRetryAt: at(T0 - 40 * MIN) });
+    await t.sweep(T0, { olderOpen: t.olderOpen });
+    expect(t.ran).toEqual(["B", "C"]);
+    const lines = () => vi.mocked(console.error).mock.calls.filter(([m]) => /intent A is PROCESSING without claimedUntil/.test(String(m))).length;
+    expect(lines()).toBe(1);
+    t.d.seed({ id: "D", payload: { subject: "lead" }, createdAt: at(T0 - 30 * MIN), nextRetryAt: at(T0 - 30 * MIN) });
+    await t.sweep(T0 + HOUR, { olderOpen: t.olderOpen });
+    expect([t.ran, lines()]).toEqual([["B", "C", "D"], 2]);
+  });
+
+  it("GD-8885: beside a real older row, the row without a claim changes nothing: the younger one waits", async () => {
+    const t = table();
+    pair(t);
+    Object.assign(t.d.rows.get("A")!, { status: "PROCESSING", claimedUntil: null });
+    t.d.seed({ id: "A2", payload: { subject: "lead" }, createdAt: at(T0 - 52 * MIN), nextRetryAt: at(T0 + MIN) });
+    await t.sweep(T0, { olderOpen: t.olderOpen });
+    expect([t.ran, t.d.rows.get("B")!.status]).toEqual([[], "WAITING"]);
+  });
+
+  it("50 rows waiting behind an older one never hide other work", async () => {
     const t = table();
     t.d.seed({ id: "A", payload: { subject: "lead" }, status: "PROCESSING", claimedUntil: at(T0 + 100 * HOUR), createdAt: at(T0 - 90 * MIN) });
     for (let i = 0; i < 50; i++) t.d.seed({ id: `b-${i}`, payload: { subject: "lead" }, createdAt: at(T0 - 60 * MIN + i), nextRetryAt: at(T0 - 60 * MIN) });
     t.d.seed({ id: "other", payload: { subject: "x", apply: "done" }, createdAt: at(T0 - 30 * MIN), nextRetryAt: at(T0 - 30 * MIN) });
-    const order: SubjectOrder = { olderOpen: t.olderOpen, whenOlderStaysOpen: "wait" };
-    await t.sweep(T0, order);
-    await t.sweep(T0 + HOUR, order);
+    await t.sweep(T0, { olderOpen: t.olderOpen });
+    await t.sweep(T0 + HOUR, { olderOpen: t.olderOpen });
     expect(t.state.get("x")).toBe("done");
   });
 
-  it("a chain is applied oldest first, and one sweep still tries at most scanLimit rows", async () => {
+  it("a chain runs oldest first over the sweeps it takes", async () => {
     const t = table();
-    // Created 0..7, due in the reverse order.
+    // Created 0..7, due in the reverse order: the rows due longest are the youngest, so they wait and rotate.
     for (let i = 0; i < 8; i++) t.d.seed({ id: `c${i}`, payload: { subject: "lead", apply: `v${i}` }, createdAt: at(T0 - 60 * MIN + i * 1000), nextRetryAt: at(T0 - MIN - i * 1000) });
-    const order: SubjectOrder = { olderOpen: t.olderOpen, whenOlderStaysOpen: "wait" };
-    const s = await t.sweep(T0, order, 3);
-    expect([t.ran, s.candidates]).toEqual([["c0", "c1", "c2"], 3]);
-    await t.sweep(T0 + HOUR, order, 3);
-    await t.sweep(T0 + 2 * HOUR, order, 3);
+    for (let k = 0; k < 10 && t.ran.length < 8; k++) expect((await t.sweep(T0 + k * HOUR, { olderOpen: t.olderOpen }, 3)).candidates).toBeLessThanOrEqual(3);
     expect(t.ran).toEqual(["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"]);
     expect(t.state.get("lead")).toBe("v7");
   });
 
-  it("the older rows can't be read: a wait table's row waits (unknown is not 'none'), a go table's row runs", async () => {
-    for (const [whenOlderStaysOpen, status] of [["wait", "WAITING"], ["go", "COMPLETED"]] as const) {
-      const t = table();
-      pair(t);
-      t.d.rows.delete("A");
-      await t.sweep(T0, { olderOpen: async () => { throw new Error("read failed"); }, whenOlderStaysOpen });
-      expect(t.d.rows.get("B")!.status).toBe(status);
-    }
+  it("the older rows can't be read: the row waits and is moved (unknown is not 'none'), with one log line", async () => {
+    const t = table();
+    pair(t);
+    t.d.rows.delete("A");
+    await t.sweep(T0, { olderOpen: async () => { throw new Error("read failed"); } });
+    expect([t.ran, t.d.rows.get("B")!.status, t.d.rows.get("B")!.nextRetryAt]).toEqual([[], "WAITING", at(T0)]);
+    expect(vi.mocked(console.error).mock.calls.map(([m]) => String(m))).toEqual([expect.stringContaining("intent B; it waits for the next sweep: read failed")]);
   });
+
+  it("the lookup is one read per row, made just before that row runs", async () => {
+    const t = table();
+    pair(t);
+    const log: string[] = [];
+    await t.sweep(T0, { olderOpen: async (id) => { log.push(`read ${id} after ${t.ran.join("")}`); return t.olderOpen(id); } });
+    expect(log).toEqual(["read A after ", "read B after A"]);
+  });
+});
+
+/** mulberry32: a seeded random sequence, so a failure names its queue. */
+function random(seed: number) {
+  let a = seed;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let x = Math.imul(a ^ (a >>> 15), 1 | a);
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+describe("random queues, 300 hourly sweeps each", () => {
+  const TAKE = 10;
+  type Row = { id: string; subject?: string; tries: number; created: number; due: number; sweep: number };
+  /** Rows by the sweep they arrive before: a burst at the start, then a trickle. A row succeeds on try `tries` (9 = never). */
+  const queue = (seed: number, subjects: number, perHour: number): Row[] => {
+    const r = random(seed);
+    const rows: Row[] = [];
+    for (let k = 0; k < 300; k++) {
+      const n = k === 0 ? 40 + Math.floor(r() * 80) : k < 260 ? Math.floor(r() * (perHour + 1)) : 0;
+      for (let i = 0; i < n; i++) {
+        const created = T0 + k * HOUR - 1 - Math.floor(r() * (k === 0 ? 72 * HOUR : HOUR - 1));
+        rows.push({
+          id: `r${k}-${i}`, sweep: k, created, due: Math.min(created + Math.floor(r() * 3) * 20 * MIN, T0 + k * HOUR - 1), // before the sweep: a row moved behind is due at its instant
+          ...(r() < 0.6 ? { subject: `s${Math.floor(r() * subjects)}` } : {}),
+          tries: r() < 0.55 ? 1 : r() < 0.6 ? 2 + Math.floor(r() * 3) : 9,
+        });
+      }
+    }
+    return rows;
+  };
+
+  /** Runs one queue; returns each row's sweeps and every sweep's tries. */
+  async function run(rows: Row[], how: "v0.4.0" | "plain" | "wait", mustNeverDrop: boolean) {
+    const t = table();
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const firstRun = new Map<string, number>();
+    const early: string[] = [];
+    const late: string[] = [];
+    const takeBy = new Map<string, number>();
+    const seenAt = (id: string, k: number) => {
+      if (k > (takeBy.get(id) ?? k)) late.push(id);
+      takeBy.delete(id); // taken once: from here on it goes behind, and its place is counted again
+    };
+    let max = 0;
+    let twice = 0;
+    for (let k = 0; k < 300; k++) {
+      const now = T0 + k * HOUR;
+      vi.setSystemTime(at(now));
+      for (const r of rows) if (r.sweep === k) t.d.seed({ id: r.id, payload: { subject: r.subject }, createdAt: at(r.created), nextRetryAt: at(r.due) });
+      // Every due row's place in the queue says the last sweep that may take it: the rows due before it, TAKE a sweep.
+      const due = [...t.d.rows.values()].filter((r) => CLAIMABLE.includes(r.status) && r.nextRetryAt.getTime() <= now);
+      due.sort((a, b) => a.nextRetryAt.getTime() - b.nextRetryAt.getTime() || a.createdAt.getTime() - b.createdAt.getTime());
+      for (const [i, r] of due.entries()) if (!takeBy.has(r.id)) takeBy.set(r.id, k + Math.floor(i / TAKE));
+      const tried: string[] = [];
+      const drainOne = async (id: string) => {
+        tried.push(id);
+        seenAt(id, k);
+        if (!firstRun.has(id)) firstRun.set(id, k);
+        if (how === "wait" && (await t.olderOpen(id)).some((o) => o.status !== "FAILED")) early.push(id);
+        return drainBulkOp({
+          delegate: t.d, intentId: id, mustNeverDrop, selectItems: () => [1],
+          processItem: async (_i, _n, ctx) => {
+            if (ctx.attempt < byId.get(id)!.tries) throw new BulkOpTransientError("not yet");
+          },
+        });
+      };
+      const where = { status: { in: CLAIMABLE }, nextRetryAt: { lte: at(now) } };
+      if (how === "v0.4.0") {
+        // v0.4.0's loop: the rows due longest, run in that order.
+        for (const c of await t.d.findMany({ where, orderBy: [{ nextRetryAt: "asc" }, { createdAt: "asc" }], take: TAKE })) await drainOne(c.id);
+      } else {
+        const s = await drainBulkOpBatch({ delegate: t.d, where, scanLimit: TAKE, drainOne, ...(how === "wait" ? { subjectOrder: { olderOpen: (id) => { seenAt(id, k); return t.olderOpen(id); } } } : {}) });
+        max = Math.max(max, s.candidates);
+      }
+      max = Math.max(max, tried.length);
+      twice += tried.length - new Set(tried).size;
+      // Ended rows leave the fake, or 300 sweeps scan them all.
+      for (const r of [...t.d.rows.values()]) if (["COMPLETED", "DEAD_LETTER"].includes(r.status)) t.d.rows.delete(r.id);
+    }
+    return { firstRun, early, late, max, twice, open: t.d.rows.size };
+  }
+
+  it.each([[1, true], [2, true], [3, false], [4, false]])("queue %i, must-never-drop %s: every row first runs in the sweep v0.4.0 ran it in; no row twice, never more than the take", async (seed, mustNeverDrop) => {
+    const rows = queue(seed, 6, 8);
+    const [before, after] = [await run(rows, "v0.4.0", mustNeverDrop), await run(rows, "plain", mustNeverDrop)];
+    expect([after.max, after.twice, after.late]).toEqual([TAKE, 0, []]);
+    expect(Object.fromEntries(after.firstRun)).toEqual(Object.fromEntries(before.firstRun));
+  }, 60_000);
+
+  it.each([[11, 30, 4], [12, 30, 4], [13, 6, 4], [14, 6, 8]])("RED-FIRST: queue %i with the lookup (%i subjects, up to %i new rows an hour): no row runs while an older one of its subject is open; every row is taken by its place in the queue; no row twice, never more than the take", async (seed, subjects, perHour) => {
+    const rows = queue(seed, subjects, perHour);
+    const [before, after] = [await run(rows, "v0.4.0", true), await run(rows, "wait", true)];
+    expect([after.early, after.late, after.max, after.twice]).toEqual([[], [], TAKE, 0]);
+    // Every row ends, unless so many failing requests share so few subjects that they can't end one after another (13, 14).
+    if (subjects === 30) expect(after.open).toBe(0);
+    const extra = rows.filter((r) => !r.subject).map((r) => (after.firstRun.get(r.id) ?? 300) - (before.firstRun.get(r.id) ?? 300));
+    console.info(`queue ${seed}: rows ${rows.length}, open at the end ${before.open} -> ${after.open}, rows without a subject ${extra.length}: later than v0.4.0 ${extra.filter((n) => n > 0).length}, most ${Math.max(...extra)}, sooner ${extra.filter((n) => n < 0).length}`);
+  }, 60_000);
 });
 
 describe("the mixed failing and new model (AUDIT 500 Q3)", () => {
@@ -255,7 +401,7 @@ describe("the mixed failing and new model (AUDIT 500 Q3)", () => {
       await drainBulkOpBatch({
         delegate: d,
         where: { status: { in: CLAIMABLE }, nextRetryAt: { lte: at(now) } },
-        subjectOrder: { olderOpen: async () => [], whenOlderStaysOpen: "wait" },
+        subjectOrder: { olderOpen: async () => [] },
         drainOne: async (id) => {
           const row = d.rows.get(id)!;
           if (id.startsWith("new")) {

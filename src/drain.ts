@@ -465,34 +465,27 @@ async function finalizeFailure<
   return { status: decision.disposition, processed, succeeded, failed };
 }
 
-/** An open row created BEFORE a given row, in the same table and for an overlapping subject. */
+/** An open row older than a given row (`createdAt`, then `id`), in the same table and for an overlapping subject. */
 export interface OlderOpenRow {
   id: string;
-  /** PENDING, WAITING, PROCESSING, or FAILED (exhausted: tried first, never waited for). */
+  /** PENDING, WAITING or PROCESSING. A FAILED (exhausted) row may be returned; nothing waits for it. */
   status: BulkOpStatus;
-  /** Claimable now: not PROCESSING, and its `nextRetryAt` has passed. */
-  due: boolean;
+  /** The running claim's end. A PROCESSING row without one isn't a running claim, so nothing waits for it. */
+  claimedUntil: Date | null;
 }
 
 /**
- * Per-subject order for the batch sweep (v0.5.0, Platform KA 5650; GD-8617, GD-8618, GD-8619).
- *
- * Under the due order a younger request can come before an older one for the same subject (the
- * older one failed and is due again later), so "set X, then set Y" could end at X. With this
- * option the sweep reads the older open rows before it drains a candidate, and drains the due
- * ones first, oldest first, in the same sweep.
+ * Opt-in for effects where the last (or first) writer wins: a row WAITS while an older request for the
+ * same subject is still open (v0.6.0; Platform KA 5752, AUDIT 500 GD-8881). The wait ends with the
+ * older row: a failing one is exhausted after its tries, and nothing waits for an exhausted row.
  */
 export interface SubjectOrder {
-  /** The older open rows for this row's subject(s), OLDEST FIRST; empty when there are none. A failed read must throw. */
-  olderOpen: (id: string) => PromiseLike<OlderOpenRow[]>;
   /**
-   * When an older row is still open after its try (it failed, is held, isn't due, or another runner has it):
-   *  - "wait": the younger row waits (WAITING, due now, no try spent) until the older one ends. It ends:
-   *    a failing row dead-letters after its tries. For effects where the last or first writer wins.
-   *  - "go": the younger row runs in this sweep, as before v0.4.0. For work that must never be held back.
-   * An older row that is FAILED is exhausted, so nothing waits for it under either.
+   * The older open rows for this row's subject(s), read just before the row runs; empty when there are none.
+   * If it reads a limited number, a row that holds (open, not exhausted, a real claim) must come first.
+   * A failed read must throw: unknown is not "none", so the row then waits for the next sweep.
    */
-  whenOlderStaysOpen: "wait" | "go";
+  olderOpen: (id: string) => PromiseLike<OlderOpenRow[]>;
 }
 
 /**
@@ -501,8 +494,9 @@ export interface SubjectOrder {
  * BEFORE any write. The consumer supplies `drainOne` (a closure over its own
  * drainBulkOp call with its selectItems/processItem). Spec §4.3.
  *
- * One sweep tries at most `scanLimit` rows, the older rows `subjectOrder` brings in included;
- * a candidate it doesn't reach keeps its due time, so it comes first in the next sweep.
+ * REORDER, NEVER ADD (v0.6.0): a sweep's rows are the `scanLimit` rows due longest, and nothing else
+ * takes a place. Those rows then run oldest `createdAt` first (`id` breaks a tie), so requests made one
+ * after the other run in that order when both are in the sweep.
  */
 export async function drainBulkOpBatch(args: {
   delegate: BulkOpDelegate<BulkOpIntent>;
@@ -510,11 +504,11 @@ export async function drainBulkOpBatch(args: {
   where: Record<string, unknown>;
   scanLimit?: number;
   drainOne: (id: string) => Promise<DrainResult>;
-  /** Opt-in: an older open row for the same subject is tried first. Absent = the due order alone. */
+  /** Opt-in: a row waits while an older request for the same subject is open. Absent = every row runs. */
   subjectOrder?: SubjectOrder;
   logPrefix?: string;
 }): Promise<{
-  /** Rows this sweep looked at: drained, or put behind an older row for their subject. */
+  /** Rows this sweep took: drained, or put behind the due rows to wait for an older one. */
   candidates: number;
   completed: number;
   waiting: number;
@@ -536,11 +530,11 @@ export async function drainBulkOpBatch(args: {
     where: args.where,
     orderBy: [{ nextRetryAt: "asc" }, { createdAt: "asc" }],
     take,
-    select: { id: true },
+    select: { id: true, createdAt: true },
   });
 
   const tally = {
-    candidates: 0,
+    candidates: candidates.length,
     completed: 0,
     waiting: 0,
     pending: 0,
@@ -582,49 +576,49 @@ export async function drainBulkOpBatch(args: {
     }
   };
 
-  const seen = new Set<string>();
-  /** True when a row must wait for `older`: one still open that isn't exhausted. */
-  const holds = (older: OlderOpenRow[]): boolean => older.some((o) => o.status !== "FAILED");
-
-  const visit = async (id: string): Promise<void> => {
-    if (seen.has(id) || tally.candidates >= take) return;
-    seen.add(id);
-    const order = args.subjectOrder;
-    if (order) {
-      let mustWait = false;
-      try {
-        const older = await order.olderOpen(id);
-        // Each older row is visited the same way (its own older rows first), so the order holds
-        // along a chain. Rows only point at strictly older ones, and `seen` keeps it to one try a sweep.
-        for (const o of older) {
-          if (o.due) await visit(o.id);
-        }
-        if (order.whenOlderStaysOpen === "wait" && holds(older)) {
-          mustWait = holds(await order.olderOpen(id));
-        }
-      } catch (err) {
-        // Unreadable is not "none": a "wait" row waits for a sweep that can read it.
-        mustWait = order.whenOlderStaysOpen === "wait";
+  let nullClaimLogged = false;
+  /** True when this row must wait: an older request for its subject is open, or that can't be read. */
+  const mustWait = async (id: string, order: SubjectOrder): Promise<boolean> => {
+    try {
+      const open = (await order.olderOpen(id)).filter((o) => o.status !== "FAILED"); // FAILED = exhausted
+      const unclaimed = open.find((o) => o.status === "PROCESSING" && !o.claimedUntil);
+      if (unclaimed && !nullClaimLogged) {
+        nullClaimLogged = true;
         console.error(
-          `${prefix} couldn't read the older open rows for intent ${id}; ${mustWait ? "it waits for the next sweep" : "draining it"}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
+          `${prefix} intent ${unclaimed.id} is PROCESSING without claimedUntil: not a running claim, so nothing waits for it, and the stale-claim reset can't recover it`,
         );
       }
-      if (tally.candidates >= take) return; // the older rows used the sweep; this one keeps its due time
-      if (mustWait) {
-        tally.candidates++;
-        tally.waiting++;
-        await putBehind(args.delegate, id, prefix);
-        return;
-      }
+      return open.some((o) => o.status !== "PROCESSING" || o.claimedUntil);
+    } catch (err) {
+      // Unreadable is not "none": the row waits for a sweep that can read it.
+      console.error(
+        `${prefix} couldn't read the older open rows for intent ${id}; it waits for the next sweep: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return true;
     }
-    tally.candidates++;
-    await drain(id);
   };
 
-  for (const c of candidates) await visit(c.id);
+  for (const { id } of [...candidates].sort(oldestFirst)) {
+    if (args.subjectOrder && (await mustWait(id, args.subjectOrder))) {
+      tally.waiting++;
+      await putBehind(args.delegate, id, prefix);
+    } else {
+      await drain(id);
+    }
+  }
   return tally;
+}
+
+/** `createdAt`, then `id` by code unit (Postgres's COLLATE "C"), so the order is total. */
+function oldestFirst(
+  a: { id: string; createdAt?: Date },
+  b: { id: string; createdAt?: Date },
+): number {
+  // The select asks for createdAt; a hand-written delegate that drops it falls back to id order.
+  const byAge = (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0);
+  return byAge || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
 /**

@@ -2,6 +2,25 @@
 
 All notable changes to `@rello-platform/durable-jobs`.
 
+## v0.6.0
+
+**Reorder, never add: a sweep's rows are the ones due longest, run oldest first** (Platform KA 5752; AUDIT 500 GD-8881 to GD-8885). Use this version, not v0.4.0 or v0.5.0. v0.5.0's `subjectOrder` pulled a row's older rows into the sweep, and each one spent a place: 50 exhausted rows of one lead could use every place of every sweep, so an unrelated due row never ran.
+
+### Changed
+
+- **`drainBulkOpBatch` takes the `scanLimit` rows due longest, exactly as v0.4.0, and runs them oldest `createdAt` first (`id` breaks a tie).** Nothing else takes a place, and nothing is tried twice in a sweep. Requests made one after the other run in that order whenever both are in the sweep. The `select` now asks for `createdAt` too.
+- **`subjectOrder` is `{ olderOpen }` only (breaking for v0.5.0's callers; `whenOlderStaysOpen` and `due` are gone).** `olderOpen(id)` is read once per row, just before it runs. While an older row is open the row waits: WAITING, due now, no try spent, behind the due rows. Every row that waits is moved. Nothing waits for an exhausted `FAILED` row. An unreadable answer means the row waits, with one log line. Work that must never be held back passes no `subjectOrder`: the order inside the sweep is all it needs.
+- A `PROCESSING` older row without a `claimedUntil` isn't a running claim: nothing waits for it, and it is logged once a sweep.
+- `candidates` is the number of rows selected again, as in v0.4.0.
+
+### Limits
+
+- With more than `scanLimit` rows due, a row can run in a sweep before an older one of its subject that is due later than the rows taken (a table with `subjectOrder` waits instead).
+- A row that waits uses a place in the sweep it is taken in. A row is still taken within `ceil(its place among the due rows / scanLimit)` sweeps, but a table where many failing requests share a few subjects drains more slowly than on v0.4.0.
+- A plain hold by a `gate` still counts a try unless the gate gives it back (as in every version: the claim counts it).
+
+Held rows rotate as in v0.5.0. The claim, its TTL, the try counts and the backoff are unchanged.
+
 ## v0.5.0
 
 **Held rows rotate, and a subject's requests keep their order in the batch sweep** (Platform KA 5650; AUDIT 500 GD-8616, GD-8617, GD-8618, GD-8619). Use this version, not v0.4.0: v0.4.0's due order alone has both faults below.

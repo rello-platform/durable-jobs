@@ -314,8 +314,9 @@ async function finalizeFailure(p) {
  * BEFORE any write. The consumer supplies `drainOne` (a closure over its own
  * drainBulkOp call with its selectItems/processItem). Spec §4.3.
  *
- * One sweep tries at most `scanLimit` rows, the older rows `subjectOrder` brings in included;
- * a candidate it doesn't reach keeps its due time, so it comes first in the next sweep.
+ * REORDER, NEVER ADD (v0.6.0): a sweep's rows are the `scanLimit` rows due longest, and nothing else
+ * takes a place. Those rows then run oldest `createdAt` first (`id` breaks a tie), so requests made one
+ * after the other run in that order when both are in the sweep.
  */
 export async function drainBulkOpBatch(args) {
     const prefix = args.logPrefix ?? "[durable-jobs:drainBatch]";
@@ -330,10 +331,10 @@ export async function drainBulkOpBatch(args) {
         where: args.where,
         orderBy: [{ nextRetryAt: "asc" }, { createdAt: "asc" }],
         take,
-        select: { id: true },
+        select: { id: true, createdAt: true },
     });
     const tally = {
-        candidates: 0,
+        candidates: candidates.length,
         completed: 0,
         waiting: 0,
         pending: 0,
@@ -371,48 +372,40 @@ export async function drainBulkOpBatch(args) {
             console.error(`${prefix} drainOne threw for intent ${id}: ${err instanceof Error ? err.message : String(err)}`);
         }
     };
-    const seen = new Set();
-    /** True when a row must wait for `older`: one still open that isn't exhausted. */
-    const holds = (older) => older.some((o) => o.status !== "FAILED");
-    const visit = async (id) => {
-        if (seen.has(id) || tally.candidates >= take)
-            return;
-        seen.add(id);
-        const order = args.subjectOrder;
-        if (order) {
-            let mustWait = false;
-            try {
-                const older = await order.olderOpen(id);
-                // Each older row is visited the same way (its own older rows first), so the order holds
-                // along a chain. Rows only point at strictly older ones, and `seen` keeps it to one try a sweep.
-                for (const o of older) {
-                    if (o.due)
-                        await visit(o.id);
-                }
-                if (order.whenOlderStaysOpen === "wait" && holds(older)) {
-                    mustWait = holds(await order.olderOpen(id));
-                }
+    let nullClaimLogged = false;
+    /** True when this row must wait: an older request for its subject is open, or that can't be read. */
+    const mustWait = async (id, order) => {
+        try {
+            const open = (await order.olderOpen(id)).filter((o) => o.status !== "FAILED"); // FAILED = exhausted
+            const unclaimed = open.find((o) => o.status === "PROCESSING" && !o.claimedUntil);
+            if (unclaimed && !nullClaimLogged) {
+                nullClaimLogged = true;
+                console.error(`${prefix} intent ${unclaimed.id} is PROCESSING without claimedUntil: not a running claim, so nothing waits for it, and the stale-claim reset can't recover it`);
             }
-            catch (err) {
-                // Unreadable is not "none": a "wait" row waits for a sweep that can read it.
-                mustWait = order.whenOlderStaysOpen === "wait";
-                console.error(`${prefix} couldn't read the older open rows for intent ${id}; ${mustWait ? "it waits for the next sweep" : "draining it"}: ${err instanceof Error ? err.message : String(err)}`);
-            }
-            if (tally.candidates >= take)
-                return; // the older rows used the sweep; this one keeps its due time
-            if (mustWait) {
-                tally.candidates++;
-                tally.waiting++;
-                await putBehind(args.delegate, id, prefix);
-                return;
-            }
+            return open.some((o) => o.status !== "PROCESSING" || o.claimedUntil);
         }
-        tally.candidates++;
-        await drain(id);
+        catch (err) {
+            // Unreadable is not "none": the row waits for a sweep that can read it.
+            console.error(`${prefix} couldn't read the older open rows for intent ${id}; it waits for the next sweep: ${err instanceof Error ? err.message : String(err)}`);
+            return true;
+        }
     };
-    for (const c of candidates)
-        await visit(c.id);
+    for (const { id } of [...candidates].sort(oldestFirst)) {
+        if (args.subjectOrder && (await mustWait(id, args.subjectOrder))) {
+            tally.waiting++;
+            await putBehind(args.delegate, id, prefix);
+        }
+        else {
+            await drain(id);
+        }
+    }
     return tally;
+}
+/** `createdAt`, then `id` by code unit (Postgres's COLLATE "C"), so the order is total. */
+function oldestFirst(a, b) {
+    // The select asks for createdAt; a hand-written delegate that drops it falls back to id order.
+    const byAge = (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0);
+    return byAge || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 /**
  * A row that waits for an older one: WAITING and due now, so it goes behind the rows due before
