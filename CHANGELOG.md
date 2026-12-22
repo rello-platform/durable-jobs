@@ -2,6 +2,21 @@
 
 All notable changes to `@rello-platform/durable-jobs`.
 
+## v0.7.0
+
+**A row that keeps killing its run goes behind the others, and a list that isn't a list fails like any bad payload** (Platform KA 5794; AUDIT 500 GD-8933). Use this version, not v0.6.0.
+
+### Changed
+
+- **`resetStaleClaims` gives a recovered row that is due `nextRetryAt` = that call's `now`.** Before, it kept its old due time, so it was among the first `scanLimit` rows again every hour, and `scanLimit` such rows hid every other row for good. A later time (a gate's) stands. It now makes two `updateMany` calls, so a delegate that checks write shapes must learn the first one (`nextRetryAt: { lte }` in `where`, `nextRetryAt` in `data`); Rello's voicemail delegate is one. A sweep that reads its clock after the reset still runs a recovered row in that sweep when no more than `scanLimit` rows are due.
+- **`drainBulkOp` treats items that aren't a list (or `null`/`undefined`, still `EMPTY`) like a `selectItems` that threw:** the row takes the failure ladder with a message naming the intent and the type found, never the payload. Before, a string there threw out of the drain and left the row claimed.
+
+### Limits (what v0.6.0 said, stated in full)
+
+- A `FAILED` (exhausted) row is still tried every hour, as on v0.3.0, and nothing waits for it, because waiting for a row that may never succeed would hold a user's change for ever. So an exhausted older request that succeeds on a later try can land after a newer one, and this version adds one more way there: more than `scanLimit` rows due in that table.
+- A row is taken within `ceil(place / scanLimit)` sweeps, where its place counts the rows due before it, the rows due at the same instant that are older, and any row that comes free later still due before it. It is a bound on being taken, not on finishing. An expired claim that `resetStaleClaims` recovers no longer comes free ahead of anything: a due one goes behind.
+- A row that waits for an older one waits as long as that row's own due time, which can be a day away.
+
 ## v0.6.0
 
 **Reorder, never add: a sweep's rows are the ones due longest, run oldest first** (Platform KA 5752; AUDIT 500 GD-8881 to GD-8885). Use this version, not v0.4.0 or v0.5.0. v0.5.0's `subjectOrder` pulled a row's older rows into the sweep, and each one spent a place: 50 exhausted rows of one lead could use every place of every sweep, so an unrelated due row never ran.

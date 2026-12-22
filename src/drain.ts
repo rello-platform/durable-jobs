@@ -247,7 +247,13 @@ export async function drainBulkOp<
   // ── 3. SELECT ITEMS → EMPTY terminal if none ────────────────────────────
   let items: TItem[];
   try {
-    items = args.selectItems(intent.payload as TPayload) ?? [];
+    const selected: unknown = args.selectItems(intent.payload as TPayload);
+    // Anything but a list (or nothing at all) can't be sliced into chunks: it would throw out of the drain and leave the
+    // row claimed, to be taken again every sweep (GD-8933). The type only, never the payload.
+    if (selected !== null && selected !== undefined && !Array.isArray(selected)) {
+      throw new Error(`the items of intent ${intent.id} are a ${typeof selected}, not a list`);
+    }
+    items = (selected as TItem[] | null | undefined) ?? [];
   } catch (err) {
     // A payload we can't even parse is a permanent error — fail/dead-letter it.
     return finalizeFailure({
@@ -478,6 +484,10 @@ export interface OlderOpenRow {
  * Opt-in for effects where the last (or first) writer wins: a row WAITS while an older request for the
  * same subject is still open (v0.6.0; Platform KA 5752, AUDIT 500 GD-8881). The wait ends with the
  * older row: a failing one is exhausted after its tries, and nothing waits for an exhausted row.
+ * A wait lasts as long as the older row's own due time, which can be a day away.
+ *
+ * ACCEPTED LIMIT (GD-8932): an exhausted older request is still tried, and if a later try succeeds it
+ * can land after a newer one. Waiting for a row that may never succeed would hold a user's change for ever.
  */
 export interface SubjectOrder {
   /**
@@ -658,6 +668,12 @@ async function putBehind(
  * updateMany WHERE { status:PROCESSING, claimedUntil:{lt:now} } → PENDING. Without
  * this, a dead runner's rows are lost (the PFP 25k-stuck-row class). Idempotent;
  * count-first (returns {recovered:0} when nothing is stale, no further work).
+ *
+ * A RECOVERED ROW GOES BEHIND (v0.7.0, AUDIT 500 GD-8933). A recovered row that is due gets
+ * nextRetryAt = this call's `now`. Left at its old due time, a row that kills its run every
+ * time was among the first `take` again every hour, and `take` of them hid every other row
+ * for ever. A later time (a gate's) stands. A sweep that reads its clock after this call
+ * still takes the row, in its turn.
  */
 export async function resetStaleClaims(args: {
   delegate: BulkOpDelegate<BulkOpIntent>;
@@ -669,16 +685,21 @@ export async function resetStaleClaims(args: {
   // claimedUntil already encodes now+ttl; a claimedUntil in the PAST means the
   // claim expired. staleBeforeMs (default 0) lets a consumer add extra grace.
   const cutoff = new Date(now.getTime() - (args.staleBeforeMs ?? 0));
-  const res = await args.delegate.updateMany({
-    where: { status: "PROCESSING", claimedUntil: { lt: cutoff } },
-    data: {
-      status: "PENDING",
-      claimedUntil: null,
-      lastError: "reset from stale PROCESSING (claim TTL expired — runner crash recovery)",
-    },
+  const stale = { status: "PROCESSING", claimedUntil: { lt: cutoff } };
+  const data = {
+    status: "PENDING",
+    claimedUntil: null,
+    lastError: "reset from stale PROCESSING (claim TTL expired — runner crash recovery)",
+  } as const;
+  // The due ones first: once reset they are no longer PROCESSING, so each row is counted once.
+  const due = await args.delegate.updateMany({
+    where: { ...stale, nextRetryAt: { lte: now } },
+    data: { ...data, nextRetryAt: now },
   });
-  if (res.count > 0) {
-    console.warn(`${prefix} recovered ${res.count} stale PROCESSING row(s).`);
+  const later = await args.delegate.updateMany({ where: stale, data });
+  const recovered = due.count + later.count;
+  if (recovered > 0) {
+    console.warn(`${prefix} recovered ${recovered} stale PROCESSING row(s).`);
   }
-  return { recovered: res.count };
+  return { recovered };
 }

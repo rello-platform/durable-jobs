@@ -127,6 +127,10 @@ export interface OlderOpenRow {
  * Opt-in for effects where the last (or first) writer wins: a row WAITS while an older request for the
  * same subject is still open (v0.6.0; Platform KA 5752, AUDIT 500 GD-8881). The wait ends with the
  * older row: a failing one is exhausted after its tries, and nothing waits for an exhausted row.
+ * A wait lasts as long as the older row's own due time, which can be a day away.
+ *
+ * ACCEPTED LIMIT (GD-8932): an exhausted older request is still tried, and if a later try succeeds it
+ * can land after a newer one. Waiting for a row that may never succeed would hold a user's change for ever.
  */
 export interface SubjectOrder {
     /**
@@ -170,6 +174,12 @@ export declare function drainBulkOpBatch(args: {
  * updateMany WHERE { status:PROCESSING, claimedUntil:{lt:now} } → PENDING. Without
  * this, a dead runner's rows are lost (the PFP 25k-stuck-row class). Idempotent;
  * count-first (returns {recovered:0} when nothing is stale, no further work).
+ *
+ * A RECOVERED ROW GOES BEHIND (v0.7.0, AUDIT 500 GD-8933). A recovered row that is due gets
+ * nextRetryAt = this call's `now`. Left at its old due time, a row that kills its run every
+ * time was among the first `take` again every hour, and `take` of them hid every other row
+ * for ever. A later time (a gate's) stands. A sweep that reads its clock after this call
+ * still takes the row, in its turn.
  */
 export declare function resetStaleClaims(args: {
     delegate: BulkOpDelegate<BulkOpIntent>;
