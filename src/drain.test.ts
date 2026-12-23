@@ -329,4 +329,107 @@ describe("drainBulkOpBatch", () => {
     expect(res.waiting).toBe(1);
     expect(res.failed).toBe(1);
   });
+
+  // ── v0.4.0 — DUE ORDER (Platform KA 5453 unit C, ruled 2026-12-20 21:03Z) ──
+  // The hourly sweep took the 50 OLDEST due rows (createdAt asc), so a group of
+  // old rows that fail every try held all 50 places every hour and a newer due
+  // row waited behind them. Due rows are now taken by nextRetryAt, then
+  // createdAt: a row that just failed (nextRetryAt = now + backoff) goes to the
+  // back. ⚑ The in-memory FakeDelegate honours orderBy since v0.4.0; the real
+  // proof of the order is Rello's real-Postgres backstop suite.
+
+  it("ORDER: asks for due rows by nextRetryAt, then createdAt, 50 at a time", async () => {
+    const d = new FakeDelegate();
+    const spy = vi.spyOn(d, "findMany");
+    d.seed({ id: "a", status: "PENDING" });
+    await drainBulkOpBatch({
+      delegate: d,
+      where: { status: { in: ["PENDING"] } },
+      drainOne: async () => ({ status: "COMPLETED", processed: 1, succeeded: 1, failed: 0 }),
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0][0]).toEqual({
+      where: { status: { in: ["PENDING"] } },
+      orderBy: [{ nextRetryAt: "asc" }, { createdAt: "asc" }],
+      take: 50,
+      select: { id: true, createdAt: true },
+    });
+  });
+
+  it("BACKLOG: 60 old rows that just failed + 1 new due row → the new row runs in the first sweep", async () => {
+    const d = new FakeDelegate();
+    const sweepAt = Date.parse("2026-12-20T22:00:00Z");
+    const H = 3_600_000;
+    // The new row: created and due 50 min before the sweep (its event-dispatch
+    // drain never ran). The old rows: created days ago, they just failed at the
+    // previous try 45 min before the sweep and are due again 37 min before it
+    // (45 min ago + the package's 8 min backoff cap) — after the new row.
+    d.seed({
+      id: "new",
+      status: "PENDING",
+      createdAt: new Date(sweepAt - 50 * 60_000),
+      nextRetryAt: new Date(sweepAt - 50 * 60_000),
+    });
+    for (let i = 0; i < 60; i++) {
+      d.seed({
+        id: `old-${String(i).padStart(2, "0")}`,
+        status: "PENDING",
+        attempts: 3,
+        createdAt: new Date(sweepAt - 72 * H + i * 1000),
+        nextRetryAt: new Date(sweepAt - 37 * 60_000),
+      });
+    }
+    const drained: string[] = [];
+    const res = await drainBulkOpBatch({
+      delegate: d,
+      where: { status: { in: ["PENDING", "WAITING", "FAILED"] }, nextRetryAt: { lte: new Date(sweepAt) } },
+      drainOne: async (id) => {
+        drained.push(id);
+        return id === "new"
+          ? { status: "COMPLETED", processed: 1, succeeded: 1, failed: 0 }
+          : { status: "PENDING", processed: 1, succeeded: 0, failed: 1 };
+      },
+    });
+    expect(res.candidates).toBe(50);
+    // v0.6.0: the due order picks the rows, then they run oldest first; the new row is the youngest.
+    expect(drained.at(-1)).toBe("new");
+    expect(res.completed).toBe(1);
+  });
+
+  it("TIE: rows due at the same instant go oldest first", async () => {
+    const d = new FakeDelegate();
+    const due = new Date("2026-12-20T21:00:00Z");
+    // Seeded NEWEST first, so insertion order is the reverse of createdAt order.
+    for (let i = 59; i >= 0; i--) {
+      d.seed({
+        id: `r-${String(i).padStart(2, "0")}`,
+        status: "PENDING",
+        createdAt: new Date(Date.parse("2026-12-18T00:00:00Z") + i * 60_000),
+        nextRetryAt: due,
+      });
+    }
+    const drained: string[] = [];
+    const res = await drainBulkOpBatch({
+      delegate: d,
+      where: { status: { in: ["PENDING"] } },
+      drainOne: async (id) => {
+        drained.push(id);
+        return { status: "COMPLETED", processed: 1, succeeded: 1, failed: 0 };
+      },
+    });
+    expect(res.candidates).toBe(50);
+    expect(drained).toEqual(Array.from({ length: 50 }, (_, i) => `r-${String(i).padStart(2, "0")}`));
+  });
+
+  it("TAKE: a sweep over 61 due rows takes exactly 50 (DEFAULT_SCAN_LIMIT)", async () => {
+    const d = new FakeDelegate();
+    for (let i = 0; i < 61; i++) d.seed({ id: `t-${i}`, status: "PENDING" });
+    const res = await drainBulkOpBatch({
+      delegate: d,
+      where: { status: { in: ["PENDING"] } },
+      drainOne: async () => ({ status: "COMPLETED", processed: 1, succeeded: 1, failed: 0 }),
+    });
+    expect(res.candidates).toBe(50);
+    expect(d.rows.size).toBe(61);
+  });
 });

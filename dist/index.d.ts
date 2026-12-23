@@ -19,7 +19,7 @@ export { DURABLE_INTENT_COLUMNS, DURABLE_INTENT_INDEXES, generateIntentModel, } 
 export { enqueueBulkOp } from "./enqueue.js";
 export type { EnqueueArgs, EnqueueResult } from "./enqueue.js";
 export { drainBulkOp, drainBulkOpBatch, resetStaleClaims, DEFAULT_CLAIM_TTL_MS, DEFAULT_CHUNK_SIZE, DEFAULT_SCAN_LIMIT, } from "./drain.js";
-export type { DrainArgs, DrainResult, DrainItemCtx, DrainChunkRange, } from "./drain.js";
+export type { DrainArgs, DrainResult, DrainItemCtx, DrainChunkRange, OlderOpenRow, SubjectOrder, } from "./drain.js";
 export { advanceProgress, mergeProgressMap, advisoryLockKey, } from "./progress.js";
 export type { ProgressTxClient } from "./progress.js";
 export { reconcileStatus, HEALTH_STATUSES } from "./status.js";

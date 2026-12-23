@@ -272,6 +272,10 @@ expect(res.ok).toBe(true);              // writes stayed constant (1) across eve
 
 Tuning constants: `DEFAULT_CLAIM_TTL_MS` (15 min), `DEFAULT_CHUNK_SIZE` (25), `DEFAULT_SCAN_LIMIT` (50), `DEFAULT_BACKOFF_BASE_MS` (30s), `DEFAULT_BACKOFF_CAP_MS` (8 min).
 
+`drainBulkOpBatch` takes the `DEFAULT_SCAN_LIMIT` rows due longest (`nextRetryAt`, then `createdAt`; v0.4.0), so a row that just failed goes to the back. It runs those rows oldest `createdAt` first, then `id` (v0.6.0). Nothing else ever takes a place in the sweep. Index `(status, nextRetryAt)`.
+
+A row a `gate` holds goes to the back too (v0.5.0), unless the gate wrote a later `nextRetryAt` itself. The claim counts a try, so a plain hold still counts one unless the gate gives it back. When two requests for one subject must land in the order they were made (a stage set twice, a tag added then removed), pass `subjectOrder: { olderOpen }` (v0.6.0): one read per row, just before it runs, and the row waits (no try spent, moved to the back) while an older one is open. Nothing waits for an exhausted `FAILED` row or for a `PROCESSING` row without a `claimedUntil`; a read that fails means the row waits.
+
 ### Testing entry — `@rello-platform/durable-jobs/testing` (v0.1.1)
 
 | Symbol | Purpose |

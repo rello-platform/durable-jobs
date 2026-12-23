@@ -105,10 +105,22 @@ export async function drainBulkOp(args) {
         }
         if (unmet) {
             if (claim) {
-                await args.delegate.updateMany({
-                    where: { id: intent.id, status: "PROCESSING" }, // claim-match guard
-                    data: { status: "WAITING", claimedUntil: null },
+                // HELD ROWS ROTATE (v0.5.0, Platform KA 5650, GD-8616). The batch sweep takes the
+                // rows due longest, so a held row that kept its due time took a place on every sweep,
+                // and 50 of them hid all other work for as long as they were held. `now` is the claim's
+                // instant: never earlier than the row's due time (the claim required that), never in the
+                // future, so a kick after the hold lifts still claims the row. Conditional on the row
+                // still being due: a gate may have written its own resume time, and that one stands.
+                const moved = await args.delegate.updateMany({
+                    where: { id: intent.id, status: "PROCESSING", nextRetryAt: { lte: now } }, // claim-match guard
+                    data: { status: "WAITING", claimedUntil: null, nextRetryAt: now },
                 });
+                if (moved.count === 0) {
+                    await args.delegate.updateMany({
+                        where: { id: intent.id, status: "PROCESSING" }, // claim-match guard
+                        data: { status: "WAITING", claimedUntil: null },
+                    });
+                }
             }
             return { status: "WAITING", processed: 0, succeeded: 0, failed: 0 };
         }
@@ -116,7 +128,13 @@ export async function drainBulkOp(args) {
     // ── 3. SELECT ITEMS → EMPTY terminal if none ────────────────────────────
     let items;
     try {
-        items = args.selectItems(intent.payload) ?? [];
+        const selected = args.selectItems(intent.payload);
+        // Anything but a list (or nothing at all) can't be sliced into chunks: it would throw out of the drain and leave the
+        // row claimed, to be taken again every sweep (GD-8933). The type only, never the payload.
+        if (selected !== null && selected !== undefined && !Array.isArray(selected)) {
+            throw new Error(`the items of intent ${intent.id} are a ${typeof selected}, not a list`);
+        }
+        items = selected ?? [];
     }
     catch (err) {
         // A payload we can't even parse is a permanent error — fail/dead-letter it.
@@ -301,15 +319,25 @@ async function finalizeFailure(p) {
  * idle-skip (Neon HR-2): selects with `take`, returns early on zero candidates
  * BEFORE any write. The consumer supplies `drainOne` (a closure over its own
  * drainBulkOp call with its selectItems/processItem). Spec §4.3.
+ *
+ * REORDER, NEVER ADD (v0.6.0): a sweep's rows are the `scanLimit` rows due longest, and nothing else
+ * takes a place. Those rows then run oldest `createdAt` first (`id` breaks a tie), so requests made one
+ * after the other run in that order when both are in the sweep.
  */
 export async function drainBulkOpBatch(args) {
     const prefix = args.logPrefix ?? "[durable-jobs:drainBatch]";
     const take = args.scanLimit ?? DEFAULT_SCAN_LIMIT;
+    // DUE ORDER (v0.4.0, Platform KA 5453 unit C): the row due longest goes
+    // first, and the older row breaks a tie. Under createdAt-only ordering a group
+    // of old rows that fail every try held all `take` places on every sweep (a
+    // failed row keeps its createdAt), so a newer due row waited behind them until
+    // they left the queue. A row that just failed has nextRetryAt = now + backoff
+    // and goes to the back. Every Rello Pending* model indexes (status, nextRetryAt).
     const candidates = await args.delegate.findMany({
         where: args.where,
-        orderBy: { createdAt: "asc" },
+        orderBy: [{ nextRetryAt: "asc" }, { createdAt: "asc" }],
         take,
-        select: { id: true },
+        select: { id: true, createdAt: true },
     });
     const tally = {
         candidates: candidates.length,
@@ -322,9 +350,9 @@ export async function drainBulkOpBatch(args) {
     };
     if (candidates.length === 0)
         return tally; // count-first idle skip
-    for (const c of candidates) {
+    const drain = async (id) => {
         try {
-            const res = await args.drainOne(c.id);
+            const res = await args.drainOne(id);
             switch (res.status) {
                 case "COMPLETED":
                     tally.completed++;
@@ -347,16 +375,79 @@ export async function drainBulkOpBatch(args) {
         }
         catch (err) {
             tally.pending++;
-            console.error(`${prefix} drainOne threw for intent ${c.id}: ${err instanceof Error ? err.message : String(err)}`);
+            console.error(`${prefix} drainOne threw for intent ${id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    };
+    let nullClaimLogged = false;
+    /** True when this row must wait: an older request for its subject is open, or that can't be read. */
+    const mustWait = async (id, order) => {
+        try {
+            const open = (await order.olderOpen(id)).filter((o) => o.status !== "FAILED"); // FAILED = exhausted
+            const unclaimed = open.find((o) => o.status === "PROCESSING" && !o.claimedUntil);
+            if (unclaimed && !nullClaimLogged) {
+                nullClaimLogged = true;
+                console.error(`${prefix} intent ${unclaimed.id} is PROCESSING without claimedUntil: not a running claim, so nothing waits for it, and the stale-claim reset can't recover it`);
+            }
+            return open.some((o) => o.status !== "PROCESSING" || o.claimedUntil);
+        }
+        catch (err) {
+            // Unreadable is not "none": the row waits for a sweep that can read it.
+            console.error(`${prefix} couldn't read the older open rows for intent ${id}; it waits for the next sweep: ${err instanceof Error ? err.message : String(err)}`);
+            return true;
+        }
+    };
+    for (const { id } of [...candidates].sort(oldestFirst)) {
+        if (args.subjectOrder && (await mustWait(id, args.subjectOrder))) {
+            tally.waiting++;
+            await putBehind(args.delegate, id, prefix);
+        }
+        else {
+            await drain(id);
         }
     }
     return tally;
+}
+/** `createdAt`, then `id` by code unit (Postgres's COLLATE "C"), so the order is total. */
+function oldestFirst(a, b) {
+    // The select asks for createdAt; a hand-written delegate that drops it falls back to id order.
+    const byAge = (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0);
+    return byAge || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+/**
+ * A row that waits for an older one: WAITING and due now, so it goes behind the rows due before
+ * it and takes no place from them. No claim, so no try is spent. An exhausted FAILED row keeps
+ * its status (it must not start holding younger rows again); only its due time moves.
+ */
+async function putBehind(delegate, id, prefix) {
+    const now = new Date();
+    try {
+        const waiting = await delegate.updateMany({
+            where: { id, status: { in: ["PENDING", "WAITING"] }, nextRetryAt: { lte: now } },
+            data: { status: "WAITING", nextRetryAt: now },
+        });
+        if (waiting.count === 0) {
+            await delegate.updateMany({
+                where: { id, status: "FAILED", nextRetryAt: { lte: now } },
+                data: { nextRetryAt: now },
+            });
+        }
+    }
+    catch (err) {
+        // It stays as it was and is read again next sweep.
+        console.error(`${prefix} couldn't move waiting intent ${id} behind the due rows: ${err instanceof Error ? err.message : String(err)}`);
+    }
 }
 /**
  * Reset stale claims (the backstop's MANDATORY first step — Kelly D1 2026-06-19).
  * updateMany WHERE { status:PROCESSING, claimedUntil:{lt:now} } → PENDING. Without
  * this, a dead runner's rows are lost (the PFP 25k-stuck-row class). Idempotent;
  * count-first (returns {recovered:0} when nothing is stale, no further work).
+ *
+ * A RECOVERED ROW GOES BEHIND (v0.7.0, AUDIT 500 GD-8933). A recovered row that is due gets
+ * nextRetryAt = this call's `now`. Left at its old due time, a row that kills its run every
+ * time was among the first `take` again every hour, and `take` of them hid every other row
+ * for ever. A later time (a gate's) stands. A sweep that reads its clock after this call
+ * still takes the row, in its turn.
  */
 export async function resetStaleClaims(args) {
     const prefix = args.logPrefix ?? "[durable-jobs:resetStaleClaims]";
@@ -364,17 +455,22 @@ export async function resetStaleClaims(args) {
     // claimedUntil already encodes now+ttl; a claimedUntil in the PAST means the
     // claim expired. staleBeforeMs (default 0) lets a consumer add extra grace.
     const cutoff = new Date(now.getTime() - (args.staleBeforeMs ?? 0));
-    const res = await args.delegate.updateMany({
-        where: { status: "PROCESSING", claimedUntil: { lt: cutoff } },
-        data: {
-            status: "PENDING",
-            claimedUntil: null,
-            lastError: "reset from stale PROCESSING (claim TTL expired — runner crash recovery)",
-        },
+    const stale = { status: "PROCESSING", claimedUntil: { lt: cutoff } };
+    const data = {
+        status: "PENDING",
+        claimedUntil: null,
+        lastError: "reset from stale PROCESSING (claim TTL expired — runner crash recovery)",
+    };
+    // The due ones first: once reset they are no longer PROCESSING, so each row is counted once.
+    const due = await args.delegate.updateMany({
+        where: { ...stale, nextRetryAt: { lte: now } },
+        data: { ...data, nextRetryAt: now },
     });
-    if (res.count > 0) {
-        console.warn(`${prefix} recovered ${res.count} stale PROCESSING row(s).`);
+    const later = await args.delegate.updateMany({ where: stale, data });
+    const recovered = due.count + later.count;
+    if (recovered > 0) {
+        console.warn(`${prefix} recovered ${recovered} stale PROCESSING row(s).`);
     }
-    return { recovered: res.count };
+    return { recovered };
 }
 //# sourceMappingURL=drain.js.map

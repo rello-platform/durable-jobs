@@ -50,6 +50,8 @@ export type {
   DrainResult,
   DrainItemCtx,
   DrainChunkRange,
+  OlderOpenRow,
+  SubjectOrder,
 } from "./drain.js";
 
 // ── Progress + reconciling status (§4.4) ─────────────────────────────────

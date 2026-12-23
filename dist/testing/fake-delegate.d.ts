@@ -47,6 +47,7 @@ export declare class FakeDelegate implements BulkOpDelegate<BulkOpIntent> {
     findMany(args: {
         where: Record<string, unknown>;
         take?: number;
+        orderBy?: unknown;
     }): Promise<Array<{
         id: string;
     } & Partial<BulkOpIntent>>>;

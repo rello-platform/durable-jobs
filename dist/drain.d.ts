@@ -63,6 +63,10 @@ export interface DrainArgs<TPayload, TItem, TItemResult, TIntent extends BulkOpI
     /**
      * Cross-instance ordering gate (opt-in). Returns true while a prerequisite is
      * unmet; the drain releases the row to WAITING and the backstop re-attempts.
+     *
+     * v0.5.0: the release moves the row's `nextRetryAt` up to the claim's own instant, so
+     * a held row goes behind the rows due before it (it stays claimable at once). A gate
+     * that sets a LATER `nextRetryAt` on the row itself (a resume time) keeps it.
      */
     gate?: (intent: TIntent) => Promise<boolean>;
     /** Pull the work items out of the PERSISTED payload (never the request body). */
@@ -111,11 +115,40 @@ export interface DrainResult {
  * See module header for the invariant map.
  */
 export declare function drainBulkOp<TPayload, TItem, TItemResult, TIntent extends BulkOpIntent = BulkOpIntent>(args: DrainArgs<TPayload, TItem, TItemResult, TIntent>): Promise<DrainResult>;
+/** An open row older than a given row (`createdAt`, then `id`), in the same table and for an overlapping subject. */
+export interface OlderOpenRow {
+    id: string;
+    /** PENDING, WAITING or PROCESSING. A FAILED (exhausted) row may be returned; nothing waits for it. */
+    status: BulkOpStatus;
+    /** The running claim's end. A PROCESSING row without one isn't a running claim, so nothing waits for it. */
+    claimedUntil: Date | null;
+}
+/**
+ * Opt-in for effects where the last (or first) writer wins: a row WAITS while an older request for the
+ * same subject is still open (v0.6.0; Platform KA 5752, AUDIT 500 GD-8881). The wait ends with the
+ * older row: a failing one is exhausted after its tries, and nothing waits for an exhausted row.
+ * A wait lasts as long as the older row's own due time, which can be a day away.
+ *
+ * ACCEPTED LIMIT (GD-8932): an exhausted older request is still tried, and if a later try succeeds it
+ * can land after a newer one. Waiting for a row that may never succeed would hold a user's change for ever.
+ */
+export interface SubjectOrder {
+    /**
+     * The older open rows for this row's subject(s), read just before the row runs; empty when there are none.
+     * If it reads a limited number, a row that holds (open, not exhausted, a real claim) must come first.
+     * A failed read must throw: unknown is not "none", so the row then waits for the next sweep.
+     */
+    olderOpen: (id: string) => PromiseLike<OlderOpenRow[]>;
+}
 /**
  * Drain ALL claimable rows for a selector (the backstop's inner loop). Count-first
  * idle-skip (Neon HR-2): selects with `take`, returns early on zero candidates
  * BEFORE any write. The consumer supplies `drainOne` (a closure over its own
  * drainBulkOp call with its selectItems/processItem). Spec §4.3.
+ *
+ * REORDER, NEVER ADD (v0.6.0): a sweep's rows are the `scanLimit` rows due longest, and nothing else
+ * takes a place. Those rows then run oldest `createdAt` first (`id` breaks a tie), so requests made one
+ * after the other run in that order when both are in the sweep.
  */
 export declare function drainBulkOpBatch(args: {
     delegate: BulkOpDelegate<BulkOpIntent>;
@@ -123,8 +156,11 @@ export declare function drainBulkOpBatch(args: {
     where: Record<string, unknown>;
     scanLimit?: number;
     drainOne: (id: string) => Promise<DrainResult>;
+    /** Opt-in: a row waits while an older request for the same subject is open. Absent = every row runs. */
+    subjectOrder?: SubjectOrder;
     logPrefix?: string;
 }): Promise<{
+    /** Rows this sweep took: drained, or put behind the due rows to wait for an older one. */
     candidates: number;
     completed: number;
     waiting: number;
@@ -138,6 +174,12 @@ export declare function drainBulkOpBatch(args: {
  * updateMany WHERE { status:PROCESSING, claimedUntil:{lt:now} } → PENDING. Without
  * this, a dead runner's rows are lost (the PFP 25k-stuck-row class). Idempotent;
  * count-first (returns {recovered:0} when nothing is stale, no further work).
+ *
+ * A RECOVERED ROW GOES BEHIND (v0.7.0, AUDIT 500 GD-8933). A recovered row that is due gets
+ * nextRetryAt = this call's `now`. Left at its old due time, a row that kills its run every
+ * time was among the first `take` again every hour, and `take` of them hid every other row
+ * for ever. A later time (a gate's) stands. A sweep that reads its clock after this call
+ * still takes the row, in its turn.
  */
 export declare function resetStaleClaims(args: {
     delegate: BulkOpDelegate<BulkOpIntent>;
